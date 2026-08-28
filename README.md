@@ -1,39 +1,31 @@
 # kitty-remote-session-navigator.nvim
 
 Seamless `<C-h/j/k/l>` navigation between Neovim splits and
-[kitty](https://sw.kovidgoyal.net/kitty/) OS windows — built to keep working
-inside **persistent remote sessions** (ZMX, tmux, …) where kitty's
-`KITTY_LISTEN_ON` environment variable goes stale after you re-attach.
-
-Move left/down/up/right and the cursor crosses from a Neovim split into a
-neighboring kitty window (and back) as if they were one seamless grid.
+[kitty](https://sw.kovidgoyal.net/kitty/) inside **persistent remote
+sessions** (ZMX, tmux, …) where kitty's `KITTY_LISTEN_ON` environment
+variable goes stale after you re-attach.
 
 ## Background
 
 The concepts here are based on
-[knubie/vim-kitty-navigator](https://github.com/knubie/vim-kitty-navigator),
-which brings the classic vim-tmux-navigator experience to kitty.
+[knubie/vim-kitty-navigator](https://github.com/knubie/vim-kitty-navigator).
 
 This plugin **expands that idea to remote persistent sessions**. When you SSH
 into a machine and attach to a long-lived session manager (ZMX, tmux, …), the
-`KITTY_LISTEN_ON` value baked into that session's environment is whatever it was
-when the session was *first created*. After you detach and reconnect over a new
-SSH connection, kitty's remote-control socket address changes, but the stale
-env var inside the session still points at the old one — so `kitten @` commands
-fail and navigation breaks.
+`KITTY_LISTEN_ON` value is whatever it was when the session was _first created_.
+After you detach and reconnect over a new SSH connection, kitty's remote-control
+socket address changes, but the stale env var inside the persistent session
+still points at the old one.
 
-The fix: instead of trusting the environment variable, read the **current**
+Instead of trusting the environment variable, read the **current**
 `KITTY_LISTEN_ON` value from a small cache file that your SSH config refreshes on
-every connection. This design is intentionally generic and should work with any
-session-persistence tool.
-
-> **Tested only with ZMX.** tmux and others should work with the same approach
-> but are unverified — reports and PRs welcome.
+every connection. This design should (not tested) work with any
+session-persistence tool. **It is only tested for ZMX.**
 
 ## How it works
 
 1. On every SSH connection, a `RemoteCommand` writes the connection's real
-   `KITTY_LISTEN_ON` value into `~/.cache/kitty/listen_on`.
+   `KITTY_LISTEN_ON` value into `~/.cache/kitty/listen_on-<session>`.
 2. Neovim reads that file (not the env var) to discover the current
    remote-control address, then talks to kitty via `kitten @ --to <address>`.
 3. `<C-hjkl>` first tries to move between Neovim splits. At the edge of the
@@ -41,6 +33,25 @@ session-persistence tool.
 4. Neovim advertises focus to kitty by setting an `IS_VIM=true` user var on the
    focused kitty window, so kitty passes `<C-hjkl>` through to Neovim rather
    than handling them itself.
+5. The cache file is watched for changes. When the address changes — i.e. you
+   reconnected — Neovim re-sets `IS_VIM=true`, this time on the _new_ kitty OS
+   window.
+
+### One cache file per session
+
+The remote-control address is per SSH **connection**, not per host. kitty's ssh
+kitten asks OpenSSH for a _dynamic_ remote port and exports it to the remote
+shell:
+
+```go
+cmcmd = append(cmcmd, "-R", "0:"+listen_on, "-O", "forward")
+...
+cd.listen_on = "tcp:localhost:" + strconv.Itoa(port)
+```
+
+So the cache file is suffixed with a stable per-session key, taken from
+`$ZMX_SESSION` by default. Unlike the address, the session name survives
+re-attaching.
 
 ## Requirements
 
@@ -73,7 +84,7 @@ map --when-focus-on var:IS_VIM=true ctrl+l
 
 ### 2. Forward remote control over SSH
 
-To control the *local* kitty from a *remote* Neovim, use kitty's `ssh` kitten
+To control the _local_ kitty from a _remote_ Neovim, use kitty's `ssh` kitten
 with remote control forwarding enabled. In your kitty `ssh.conf`:
 
 ```conf
@@ -94,20 +105,11 @@ session. In your `~/.ssh/config`:
 Host <alias>.*
   # <your remote config>
 
-  RemoteCommand (mkdir -p ~/.cache/kitty; touch ~/.cache/kitty/listen_on; echo $KITTY_LISTEN_ON > ~/.cache/kitty/listen_on; zmx attach %k)
+  RemoteCommand (mkdir -p ~/.cache/kitty; echo $KITTY_LISTEN_ON > ~/.cache/kitty/listen_on-%k; zmx attach %k)
   ControlPath ~/.ssh/cm-%r@%h:%p
   ControlMaster auto
   ControlPersist 10m
 ```
-
-On each connection this:
-
-- creates/refreshes `~/.cache/kitty/listen_on` with the connection's real
-  `KITTY_LISTEN_ON` value, and
-- attaches (or creates) a ZMX session keyed on the kitty window id (`%k`).
-
-Swap `zmx attach %k` for your session manager's attach command if you use tmux
-or something else.
 
 ### 4. Install the plugin
 
@@ -135,9 +137,15 @@ Using [lazy.nvim](https://github.com/folke/lazy.nvim):
 
 ```lua
 require('kitty-remote-session-navigator').setup({
-  -- Path to the cache file holding the fresh KITTY_LISTEN_ON value.
-  -- Defaults to $XDG_CACHE_HOME/kitty/listen_on (or ~/.cache/kitty/listen_on).
+  -- Path to the cache file holding the fresh KITTY_LISTEN_ON value. Defaults to
+  -- $XDG_CACHE_HOME/kitty/listen_on-<session_key> (or ~/.cache/kitty/...).
+  -- Setting this explicitly ignores session_key.
   listen_on_file = nil,
+
+  -- Suffix that scopes the cache file to this persistent session, so concurrent
+  -- sessions do not overwrite each other's address. nil reads $ZMX_SESSION;
+  -- false disables the suffix, giving one file shared by every session.
+  session_key = nil,
 
   -- Register the default <C-h/j/k/l> navigation keymaps.
   keymaps = true,
@@ -147,6 +155,12 @@ require('kitty-remote-session-navigator').setup({
 
   -- Name/path of the kitten executable.
   kitten = 'kitten',
+
+  -- Watch the cache file for reconnects (address changes) via vim.uv fs_event.
+  watch = true,
+
+  -- Minimum ms between cache-file re-reads triggered by ordinary editor events.
+  check_interval = 1000,
 })
 ```
 
@@ -167,10 +181,12 @@ end
 
 ## API
 
-| Function | Description |
-| --- | --- |
-| `setup(opts)` | Configure the plugin and register keymaps/autocommands. |
-| `navigate(direction)` | Move `'h'`/`'j'`/`'k'`/`'l'`: to the adjacent Neovim split, or to the neighboring kitty window at the edge. |
+| Function              | Description                                                                                                                                                |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `setup(opts)`         | Configure the plugin and register keymaps/autocommands.                                                                                                    |
+| `navigate(direction)` | Move `'h'`/`'j'`/`'k'`/`'l'`: to the adjacent Neovim split, or to the neighboring kitty window at the edge.                                                |
+| `refresh(force)`      | Re-read the cache file and re-assert `IS_VIM` if the address changed. Call manually after an unusual reconnect; `force = false` respects `check_interval`. |
+| `listen_on_file()`    | Resolved path of the cache file this Neovim reads. Use it to confirm the SSH `RemoteCommand` writes to the same place.                                     |
 
 ## Credits
 
